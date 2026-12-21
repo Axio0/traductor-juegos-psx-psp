@@ -33,6 +33,9 @@ PREFIJO = re.compile(r"^(?:\{[0-9a-fA-F]{4}\})+")
 
 ANCHO_NOMBRE = 6
 
+# Codigos de menu de elecciones: sus lineas no se pueden reacomodar.
+ELECCION = re.compile(r"\{0ff(?:6|8|9|a)\}", re.IGNORECASE)
+
 # ---------------------------------------------------------------------------
 # Normalizacion de caracteres
 # ---------------------------------------------------------------------------
@@ -174,7 +177,11 @@ def ancho(texto):
 
 
 def envolver_linea(linea, max_ancho):
-    """Envuelve una linea sin separar codigos de control de sus palabras."""
+    """
+    Envuelve una linea sin separar codigos de control de sus palabras.
+    Conserva los espacios iniciales: en los menus alinean las opciones.
+    """
+    sangria = linea[:len(linea) - len(linea.lstrip(" "))]
     palabras = linea.split()
 
     if not palabras:
@@ -186,7 +193,7 @@ def envolver_linea(linea, max_ancho):
     for palabra in palabras:
         candidato = palabra if not actual else actual + " " + palabra
 
-        if actual and ancho(candidato) > max_ancho:
+        if actual and ancho(sangria + candidato) > max_ancho:
             resultado.append(actual)
             actual = palabra
         else:
@@ -195,7 +202,7 @@ def envolver_linea(linea, max_ancho):
     if actual:
         resultado.append(actual)
 
-    return resultado
+    return [sangria + parte for parte in resultado]
 
 
 def envolver(texto, max_ancho=32, max_lineas=4):
@@ -225,7 +232,7 @@ def es_dialogo(texto_original):
 
 
 def restaurar_bloque(original_sin_proteger, original_protegido, traducido,
-                     mapa, max_ancho, max_lineas):
+                     mapa, max_ancho, max_lineas, reflujo=False):
     """
     Comprueba los marcadores de un bloque, restaura los codigos
     y ajusta unicamente el cuerpo de los dialogos.
@@ -280,7 +287,15 @@ def restaurar_bloque(original_sin_proteger, original_protegido, traducido,
     cabecera = prefijo_traducido.group(0)
     cuerpo = restaurado[prefijo_traducido.end():]
 
-    cuerpo = envolver(cuerpo, max_ancho, max_lineas)
+    try:
+        cuerpo = envolver(cuerpo, max_ancho, max_lineas)
+    except ValueError:
+        if not reflujo or ELECCION.search(cuerpo):
+            raise
+
+        # Reflujo: se ignoran los cortes de linea del modelo, se junta el
+        # texto y se vuelve a acomodar al ancho del cuadro.
+        cuerpo = envolver(" ".join(cuerpo.split("\n")), max_ancho, max_lineas)
 
     return cabecera + cuerpo
 
@@ -409,6 +424,71 @@ def leer_traducciones(ruta):
 # Comando: ajustar
 # ---------------------------------------------------------------------------
 
+def reconstruir(original, traducido_original, validos, max_ancho, max_lineas,
+                reflujo=False):
+    """
+    Valida una traduccion y devuelve el texto final listo para insertar.
+    Lanza ValueError con el motivo si algo falla. La usan ajustar y
+    reintentar.py, asi las dos aplican exactamente las mismas reglas.
+    """
+    traducido = normalizar(traducido_original)
+
+    preparado, mapa = preparar_texto(original)
+
+    bloques_originales, separadores_originales = separar_bloques(preparado)
+    bloques_traducidos, separadores_traducidos = separar_bloques(traducido)
+
+    if separadores_originales != separadores_traducidos:
+        raise ValueError("Se modificaron o eliminaron separadores de cuadros.")
+
+    if len(bloques_originales) != len(bloques_traducidos):
+        raise ValueError("Cambio la cantidad de bloques del texto.")
+
+    # Para detectar dialogos se usa el original sin proteger.
+    originales_por_bloque, _ = separar_bloques(original)
+
+    if len(originales_por_bloque) != len(bloques_originales):
+        raise ValueError("No coincide la estructura del original.")
+
+    bloques_restaurados = []
+
+    for original_bloque, bloque_original, bloque_traducido in zip(
+        originales_por_bloque, bloques_originales, bloques_traducidos
+    ):
+        bloques_restaurados.append(restaurar_bloque(
+            original_bloque, bloque_original, bloque_traducido,
+            mapa, max_ancho, max_lineas, reflujo
+        ))
+
+    # Reconstruye el texto con los separadores originales.
+    partes = []
+
+    for i, bloque in enumerate(bloques_restaurados):
+        partes.append(bloque)
+
+        if i < len(separadores_originales):
+            partes.append(separadores_originales[i])
+
+    texto_final = "".join(partes)
+
+    # Todos los codigos originales deben estar en el mismo orden.
+    if TOK.findall(original) != TOK.findall(texto_final):
+        raise ValueError(
+            "La secuencia final de codigos no coincide con el original."
+        )
+
+    # Validacion contra la tabla de caracteres del juego.
+    invalidos = caracteres_invalidos(texto_final, validos)
+
+    if invalidos:
+        raise ValueError(
+            "Caracteres no soportados por la tabla: "
+            + " ".join(repr(c) for c in invalidos)
+        )
+
+    return texto_final
+
+
 def ajustar(args):
     ruta_original = Path(args.original)
     ruta_salida = Path(args.salida)
@@ -418,12 +498,12 @@ def ajustar(args):
 
     traducciones = leer_traducciones(args.traduccion)
 
-    # Correcciones manuales: pisan lo que venga de GTrad y sobreviven
-    # si se vuelve a exportar el CSV.
-    if args.correcciones:
-        corregidas = leer_traducciones(args.correcciones)
+    # Correcciones (automaticas o manuales): pisan lo que venga de GTrad.
+    # Se aplican en el orden dado; la ultima gana.
+    for ruta_corr in args.correcciones:
+        corregidas = leer_traducciones(ruta_corr)
         traducciones.update(corregidas)
-        print(f"Correcciones aplicadas: {len(corregidas)}")
+        print(f"Correcciones de {ruta_corr}: {len(corregidas)}")
 
     validos = cargar_tabla(args.tabla)
 
@@ -432,8 +512,7 @@ def ajustar(args):
 
     listos = {}
     revisar = []
-    procesados = 0
-    omitidos = 0
+    sin_traducir = 0
 
     for item in originales:
         identificador = str(item.get("id", ""))
@@ -442,88 +521,20 @@ def ajustar(args):
         if identificador not in traducciones:
             continue
 
-        # Se conserva la traduccion con tildes y enie para el archivo de
-        # revision; el juego recibe la version normalizada.
         traducido_original = traducciones[identificador]
-        traducido = normalizar(traducido_original)
+
+        # Si es igual al original, todavia no se tradujo: no se toca.
+        preparado, _ = preparar_texto(original)
+
+        if traducido_original.strip() == preparado.strip():
+            sin_traducir += 1
+            continue
 
         try:
-            preparado, mapa = preparar_texto(original)
-
-            bloques_originales, separadores_originales = separar_bloques(
-                preparado
+            listos[identificador] = reconstruir(
+                original, traducido_original, validos,
+                args.ancho, args.lineas, args.reflujo
             )
-            bloques_traducidos, separadores_traducidos = separar_bloques(
-                traducido
-            )
-
-            if separadores_originales != separadores_traducidos:
-                raise ValueError(
-                    "Se modificaron o eliminaron separadores de cuadros."
-                )
-
-            if len(bloques_originales) != len(bloques_traducidos):
-                raise ValueError(
-                    "Cambio la cantidad de bloques del texto."
-                )
-
-            bloques_restaurados = []
-
-            # Para detectar dialogos se usa el original sin proteger.
-            originales_por_bloque, _ = separar_bloques(original)
-
-            if len(originales_por_bloque) != len(bloques_originales):
-                raise ValueError("No coincide la estructura del original.")
-
-            for original_bloque, bloque_original, bloque_traducido in zip(
-                originales_por_bloque,
-                bloques_originales,
-                bloques_traducidos
-            ):
-                restaurado = restaurar_bloque(
-                    original_bloque,
-                    bloque_original,
-                    bloque_traducido,
-                    mapa,
-                    args.ancho,
-                    args.lineas
-                )
-                bloques_restaurados.append(restaurado)
-
-            # Reconstruye el texto con los separadores originales.
-            partes = []
-
-            for i, bloque in enumerate(bloques_restaurados):
-                partes.append(bloque)
-
-                if i < len(separadores_originales):
-                    partes.append(separadores_originales[i])
-
-            texto_final = "".join(partes)
-
-            # Verificacion final: todos los codigos originales deben
-            # estar presentes en el mismo orden.
-            codigos_originales = TOK.findall(original)
-            codigos_finales = TOK.findall(texto_final)
-
-            if codigos_originales != codigos_finales:
-                raise ValueError(
-                    "La secuencia final de codigos no coincide "
-                    "con el original."
-                )
-
-            # Validacion contra la tabla de caracteres del juego.
-            invalidos = caracteres_invalidos(texto_final, validos)
-
-            if invalidos:
-                raise ValueError(
-                    "Caracteres no soportados por la tabla: "
-                    + " ".join(repr(c) for c in invalidos)
-                )
-
-            listos[identificador] = texto_final
-            procesados += 1
-
         except Exception as error:
             revisar.append({
                 "id": identificador,
@@ -531,24 +542,22 @@ def ajustar(args):
                 "traduccion": traducido_original,
                 "motivo": str(error)
             })
-            omitidos += 1
 
     ruta_salida.parent.mkdir(parents=True, exist_ok=True)
 
     with ruta_salida.open("w", encoding="utf-8") as f:
         json.dump(listos, f, ensure_ascii=False, indent=2)
 
-    ruta_revision = ruta_salida.with_name(
-        ruta_salida.stem + "_revisar.json"
-    )
+    ruta_revision = ruta_salida.with_name(ruta_salida.stem + "_revisar.json")
 
     with ruta_revision.open("w", encoding="utf-8") as f:
         json.dump(revisar, f, ensure_ascii=False, indent=2)
 
     print()
     print("===== RESULTADO =====")
-    print(f"Textos reconstruidos: {procesados}")
-    print(f"Textos para revisar:  {omitidos}")
+    print(f"Textos reconstruidos: {len(listos)}")
+    print(f"Textos para revisar:  {len(revisar)}")
+    print(f"Sin traducir (no se tocan): {sin_traducir}")
     print(f"Archivo listo:        {ruta_salida}")
     print(f"Archivo de revision:  {ruta_revision}")
 
@@ -595,6 +604,12 @@ def main():
     p_ajustar.add_argument("--ancho", type=int, default=32)
     p_ajustar.add_argument("--lineas", type=int, default=4)
     p_ajustar.add_argument(
+        "--reflujo",
+        action="store_true",
+        help="Si un dialogo no entra, reacomodar el texto al ancho del "
+             "cuadro en vez de mandarlo a revision."
+    )
+    p_ajustar.add_argument(
         "--tabla",
         default="",
         help="Archivo UTF-8 con los caracteres validos del juego "
@@ -602,9 +617,10 @@ def main():
     )
     p_ajustar.add_argument(
         "--correcciones",
-        default="",
-        help="JSON {id: traduccion} con correcciones manuales que "
-             "reemplazan a las del CSV."
+        nargs="+",
+        default=[],
+        help="Uno o mas JSON {id: traduccion} que reemplazan a las del "
+             "CSV. Si hay varios, el ultimo gana."
     )
     p_ajustar.set_defaults(func=ajustar)
 
