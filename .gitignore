@@ -1,0 +1,40 @@
+# Material del juego (copyright): nunca subir
+*.bin
+*.BIN
+*.cue
+*.CUE
+*.iso
+*.img
+*.ecm
+*.chd
+*.sav
+*.mcr
+*.HDT
+*.hdt
+SLUS_*
+SYSTEM.CNF
+A_FILE*/
+
+# Textos extraidos, traducciones y trabajo intermedio
+*.json
+!proyecto.json
+*.csv
+lote*
+final*
+para_*
+prueba*
+R_work/
+salida/
+extraidos/
+
+# Instaladores
+*.exe
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Sistema
+Thumbs.db
+.DS_Store
