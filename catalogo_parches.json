@@ -17,7 +17,10 @@
       "resultado_bytes": 213954384,
       "parche": "HarvestMoon_ES_Beta7.xdelta",
       "salida_bin": "Harvest Moon ES Beta 7.bin",
-      "modo_pista": "MODE2/2352"
+      "modo_pista": "MODE2/2352",
+      "parche_url": "https://github.com/Axio0/traductor-juegos-psx-psp/releases/download/v0.7-beta/HarvestMoon_ES_Beta7.xdelta",
+      "parche_sha256": "4e2e593d7ad60b4a3381b5dd303b9cc5034a1ccd33657d16e6352c941e92616e",
+      "parche_bytes": 1760196
     }
   ]
 }

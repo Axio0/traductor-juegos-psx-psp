@@ -2,12 +2,14 @@
 
 Imágenes PSX BIN de una sola pista MODE2/2352. Selección y créditos.
 Uso: ejecutar y elegir un BIN, o arrastrar un BIN sobre el futuro EXE.
-Los archivos del catálogo y sus parches se buscan junto al programa.
+Catálogo actualizable desde GitHub y descarga de parches con SHA256.
+Los parches descargados se reutilizan sin conexión.
 xdelta3.exe puede estar incluido en el EXE o junto al script.
 No modifica ni reemplaza archivos existentes.
 """
 import hashlib
 import json
+import os
 import queue
 import re
 import shutil
@@ -16,11 +18,20 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
+from urllib.parse import urlsplit, unquote
+from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 CARPETA = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
            else Path(__file__).resolve().parent)
 RECURSOS = Path(getattr(sys, "_MEIPASS", CARPETA))
 NOMBRE_CATALOGO = "catalogo_parches.json"
+URL_CATALOGO = "https://raw.githubusercontent.com/Axio0/traductor-juegos-psx-psp/main/catalogo_parches.json"
+RUTA_RELEASE = "/Axio0/traductor-juegos-psx-psp/releases/download/"
+MAX_CATALOGO = 2 * 1024 * 1024
+MAX_PARCHE = 1024 * 1024 * 1024
+HOSTS_GITHUB = {"github.com", "raw.githubusercontent.com", "release-assets.githubusercontent.com",
+                "objects.githubusercontent.com", "github-releases.githubusercontent.com"}
+CAMPOS_DESCARGA = ("parche_url", "parche_sha256", "parche_bytes")
 
 
 def sha256(ruta):
@@ -43,7 +54,7 @@ def nombre_seguro(valor, extension):
     return valor
 
 
-def cargar_catalogo(ruta=None):
+def cargar_catalogo(ruta=None, *, exigir_descarga=False):
     if ruta is None:
         ruta = CARPETA / NOMBRE_CATALOGO
         if not ruta.exists() and RECURSOS != CARPETA:
@@ -78,8 +89,145 @@ def cargar_catalogo(ruta=None):
             p[campo] = p[campo].lower()
         nombre_seguro(p.get("parche"), ".xdelta")
         nombre_seguro(p.get("salida_bin"), ".bin")
+        if exigir_descarga or any(campo in p for campo in CAMPOS_DESCARGA):
+            if not all(campo in p for campo in CAMPOS_DESCARGA):
+                raise ValueError(f"Faltan datos de descarga: {p['id']}")
+            if (not isinstance(p["parche_sha256"], str) or
+                    not re.fullmatch(r"[0-9a-fA-F]{64}", p["parche_sha256"])):
+                raise ValueError(f"SHA256 de parche inválido: {p['id']}")
+            p["parche_sha256"] = p["parche_sha256"].lower()
+            if type(p["parche_bytes"]) is not int or not 0 < p["parche_bytes"] <= MAX_PARCHE:
+                raise ValueError(f"Tamaño de parche inválido: {p['id']}")
+            validar_url_parche(p["parche_url"], p["parche"])
         parches.append(p)
+    if exigir_descarga and not parches:
+        raise ValueError("El catálogo remoto está vacío.")
     return ruta.parent, parches
+
+
+def url_https_segura(url):
+    if not isinstance(url, str):
+        raise ValueError("URL de descarga inválida.")
+    try:
+        info = urlsplit(url)
+        if (info.scheme != "https" or info.hostname not in HOSTS_GITHUB or
+                info.username or info.password or info.port not in (None, 443) or
+                any(c.isspace() or ord(c) < 32 for c in url)):
+            raise ValueError("Solo se permiten descargas HTTPS de los servidores de GitHub.")
+    except ValueError as e:
+        raise ValueError("URL de descarga no permitida.") from e
+    return info
+
+
+def validar_url_parche(url, nombre):
+    info = url_https_segura(url)
+    if info.hostname != "github.com" or info.query or info.fragment:
+        raise ValueError("El parche debe estar publicado en una release oficial de GTrad.")
+    ruta = unquote(info.path)
+    if not ruta.startswith(RUTA_RELEASE):
+        raise ValueError("El enlace no pertenece al repositorio oficial de GTrad.")
+    partes = ruta[len(RUTA_RELEASE):].split("/")
+    if (len(partes) != 2 or not re.fullmatch(r"[A-Za-z0-9._-]+", partes[0])
+            or partes[0] in (".", "..") or partes[1] != nombre):
+        raise ValueError("El nombre o la versión del archivo de descarga no coincide.")
+
+
+class RedireccionGithub(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        url_https_segura(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def descargar_archivo(url, destino, maximo, informar, esperado=None):
+    """Descarga limitada por tamaño a un archivo temporal, nunca ejecutable."""
+    url_https_segura(url)
+    opener = build_opener(RedireccionGithub())
+    solicitud = Request(url, headers={"User-Agent": "GTrad-Patcher", "Accept-Encoding": "identity"})
+    total = 0
+    ultimo = -10
+    with opener.open(solicitud, timeout=30) as respuesta:
+        url_https_segura(respuesta.geturl())
+        longitud = respuesta.headers.get("Content-Length")
+        if longitud and longitud.isdecimal() and int(longitud) > maximo:
+            raise ValueError("La descarga supera el tamaño permitido.")
+        with destino.open("xb") as f:
+            while True:
+                bloque = respuesta.read(min(256 * 1024, maximo - total + 1))
+                if not bloque:
+                    break
+                total += len(bloque)
+                if total > maximo:
+                    raise ValueError("La descarga supera el tamaño permitido.")
+                f.write(bloque)
+                if esperado:
+                    porcentaje = total * 100 // esperado
+                    if porcentaje >= ultimo + 10:
+                        informar(f"Descargando parche... {porcentaje}%")
+                        ultimo = porcentaje
+    if esperado is not None and total != esperado:
+        raise ValueError("La descarga está incompleta o tiene un tamaño incorrecto.")
+
+
+def actualizar_catalogo(destino=None, informar=lambda mensaje: None):
+    """Solo reemplaza la copia local después de validar el catálogo remoto."""
+    destino = CARPETA / NOMBRE_CATALOGO if destino is None else Path(destino)
+    informar("Descargando catálogo oficial...")
+    with tempfile.TemporaryDirectory(prefix=".gtrad_catalogo_", dir=destino.parent) as tmp:
+        temporal = Path(tmp) / NOMBRE_CATALOGO
+        descargar_archivo(URL_CATALOGO, temporal, MAX_CATALOGO, informar)
+        _, parches = cargar_catalogo(temporal, exigir_descarga=True)
+        informar("Guardando catálogo verificado...")
+        os.replace(temporal, destino)
+    return len(parches)
+
+
+def verificar_parche(ruta, p):
+    if (ruta.stat().st_size != p["parche_bytes"]
+            or sha256(ruta) != p["parche_sha256"]):
+        raise ValueError(f"El parche {p['parche']} no coincide con el tamaño o SHA256 esperado.")
+
+
+def preparar_parche(carpeta, p, informar=lambda mensaje: None):
+    """Usa el parche local si es válido; solo descarga si falta."""
+    parche = carpeta / p["parche"]
+    if parche.is_symlink() or parche.resolve().parent != carpeta:
+        raise ValueError("El parche debe ser un archivo dentro de la carpeta del catálogo.")
+    if parche.is_file():
+        if "parche_sha256" in p:
+            informar("Comprobando el parche local...")
+            verificar_parche(parche, p)
+        return parche
+    if parche.exists():
+        raise FileExistsError("La ruta del parche está ocupada por otro tipo de archivo.")
+    if "parche_url" not in p:
+        raise FileNotFoundError(f"Falta el parche {p['parche']} junto al catálogo. "
+                                "Actualizá el catálogo o conseguí el archivo original.")
+    if shutil.disk_usage(carpeta).free < p["parche_bytes"] * 2:
+        raise OSError("No hay espacio libre para guardar el parche.")
+    informar(f"Descargando {p['parche']} desde GitHub...")
+    with tempfile.TemporaryDirectory(prefix=".gtrad_descarga_", dir=carpeta) as tmp:
+        temporal = Path(tmp) / p["parche"]
+        descargar_archivo(p["parche_url"], temporal, p["parche_bytes"], informar,
+                          esperado=p["parche_bytes"])
+        informar("Verificando el SHA256 del parche descargado...")
+        verificar_parche(temporal, p)
+        creado = False
+        try:
+            # Modo exclusivo: no reemplaza un parche ya existente.
+            with parche.open("xb") as dst:
+                creado = True
+                with temporal.open("rb") as src:
+                    shutil.copyfileobj(src, dst, 1024 * 1024)
+            verificar_parche(parche, p)
+        except Exception:
+            if creado:
+                try:
+                    parche.unlink()
+                except OSError:
+                    pass
+            raise
+    informar("Parche descargado y verificado.")
+    return parche
 
 
 def detectar_parches(original, parches):
@@ -101,7 +249,7 @@ def identificar_original(original, informar=lambda mensaje: None, *, catalogo=No
     informar("Identificando el BIN original...")
     compatibles = detectar_parches(original, parches)
     if not compatibles:
-        raise ValueError("BIN no reconocido. No existe un parche compatible en el catálogo.\n"
+        raise ValueError("BIN no reconocido. No existe un parche compatible en el catálogo. Probá actualizarlo.\n"
                          "No se ha modificado ningún archivo.")
     return original, compatibles
 
@@ -117,7 +265,7 @@ def aplicar_parche(original, informar=lambda mensaje: None, *, catalogo=None,
     informar("Identificando el BIN original...")
     compatibles = detectar_parches(original, parches)
     if not compatibles:
-        raise ValueError("BIN no reconocido. No existe un parche compatible en el catálogo.\n"
+        raise ValueError("BIN no reconocido. No existe un parche compatible en el catálogo. Probá actualizarlo.\n"
                          "No se ha modificado ningún archivo.")
     if parche_id is not None:
         compatibles = [p for p in compatibles if p["id"] == parche_id]
@@ -135,13 +283,8 @@ def aplicar_parche(original, informar=lambda mensaje: None, *, catalogo=None,
         if not xdelta.is_file() and RECURSOS != CARPETA:
             xdelta = CARPETA / "xdelta3.exe"
     xdelta = Path(xdelta).resolve()
-    parche = (carpeta_parches / p["parche"]).resolve()
-    if parche.parent != carpeta_parches:
-        raise ValueError("El parche debe estar dentro de la carpeta del catálogo.")
     if not xdelta.is_file():
         raise FileNotFoundError("Falta xdelta3.exe junto al programa.")
-    if not parche.is_file():
-        raise FileNotFoundError(f"Falta el parche {p['parche']} junto al catálogo.")
 
     bin_es = original.parent / p["salida_bin"]
     cue_es = bin_es.with_suffix(".cue")
@@ -165,6 +308,9 @@ def aplicar_parche(original, informar=lambda mensaje: None, *, catalogo=None,
     except UnicodeEncodeError as e:
         raise ValueError("El nombre de salida del BIN debe usar caracteres ASCII.") from e
 
+    parche = preparar_parche(carpeta_parches, p, informar)
+    if shutil.disk_usage(original.parent).free < requerido:
+        raise OSError("No hay espacio libre suficiente para generar el BIN traducido.")
     creados = []
     with tempfile.TemporaryDirectory(prefix=".gtrad_", dir=original.parent) as tmp:
         temporal = Path(tmp) / "resultado.bin"
@@ -211,7 +357,7 @@ def main():
 
     root = tk.Tk()
     root.title("GTrad Patcher")
-    root.geometry("580x420")
+    root.geometry("600x440")
     root.minsize(540, 400)
     marco = ttk.Frame(root, padding=20)
     marco.pack(fill="both", expand=True)
@@ -220,8 +366,12 @@ def main():
 
     ruta_texto = tk.StringVar(value="Ningún BIN seleccionado")
     ttk.Label(marco, textvariable=ruta_texto, wraplength=500).pack(anchor="w")
-    boton_elegir = ttk.Button(marco, text="Seleccionar BIN")
-    boton_elegir.pack(anchor="w", pady=(6, 12))
+    acciones = ttk.Frame(marco)
+    acciones.pack(fill="x", pady=(6, 12))
+    boton_elegir = ttk.Button(acciones, text="Seleccionar BIN")
+    boton_elegir.pack(side="left")
+    boton_actualizar = ttk.Button(acciones, text="Actualizar catálogo")
+    boton_actualizar.pack(side="right")
 
     ficha = ttk.LabelFrame(marco, text="Traducción compatible", padding=12)
     ficha.pack(fill="x", pady=(0, 12))
@@ -285,6 +435,7 @@ def main():
         nonlocal ocupado
         ocupado = valor
         boton_elegir.configure(state="disabled" if valor else "normal")
+        boton_actualizar.configure(state="disabled" if valor else "normal")
         selector.configure(state="readonly" if len(opciones) > 1 and not valor else "disabled")
         actualizar_ficha()
         if valor:
@@ -357,6 +508,18 @@ def main():
                         aplicar_seleccion()
                     else:
                         estado.set(f"{len(opciones)} traducciones compatibles. Elegí una.")
+                elif clase == "catalogo_ok":
+                    original = None
+                    opciones = []
+                    selector.set("")
+                    selector.configure(values=())
+                    ruta_texto.set("Ningún BIN seleccionado")
+                    cambiar_ocupado(False)
+                    estado.set(f"Catálogo actualizado: {contenido} traducciones. Seleccioná el BIN.")
+                elif clase == "catalogo_error":
+                    cambiar_ocupado(False)
+                    estado.set("No se actualizó el catálogo. Se conserva la copia local.")
+                    messagebox.showerror("Error de actualización", contenido, parent=root)
                 elif clase == "ok":
                     (bin_es, cue_es), p = contenido
                     cambiar_ocupado(False)
@@ -377,6 +540,21 @@ def main():
             pass
         root.after(100, recibir)
 
+    def actualizar():
+        if ocupado:
+            return
+        estado.set("Buscando el catálogo oficial de GTrad...")
+        cambiar_ocupado(True)
+
+        def trabajo():
+            try:
+                cantidad = actualizar_catalogo(informar=lambda s: mensajes.put(("estado", s)))
+                mensajes.put(("catalogo_ok", cantidad))
+            except Exception as e:
+                mensajes.put(("catalogo_error", str(e)))
+
+        threading.Thread(target=trabajo, daemon=False).start()
+
     def elegir():
         ruta = filedialog.askopenfilename(
             title="Elegí el BIN original de PSX",
@@ -384,6 +562,7 @@ def main():
         ejecutar(ruta)
 
     boton_elegir.configure(command=elegir)
+    boton_actualizar.configure(command=actualizar)
     boton_aplicar.configure(command=aplicar_seleccion)
     boton_proyecto.configure(command=abrir_proyecto)
     selector.bind("<<ComboboxSelected>>", actualizar_ficha)
