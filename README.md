@@ -137,3 +137,11 @@ Proyecto de fans no oficial, independiente de los titulares del juego.
 No se distribuyen imágenes completas del juego ni volcados completos de sus
 recursos o textos. Hace falta una copia propia compatible. La traducción se
 plantea como un parche gratuito.
+
+## Apoyá el desarrollo de GTrad
+
+GTrad y sus traducciones son gratuitas. Si querés apoyar el
+desarrollo del proyecto, podés realizar una donación voluntaria.
+
+- [☕ Cafecito (Argentina)](https://cafecito.app/axio0)
+- [❤️ Ko-fi (Internacional)](https://ko-fi.com/axio0)
