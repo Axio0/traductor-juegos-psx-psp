@@ -244,6 +244,16 @@ def identificar_original(original, informar=lambda mensaje: None, *, catalogo=No
     original = Path(original).resolve(strict=True)
     if not original.is_file() or original.suffix.lower() != ".bin":
         raise ValueError("Seleccioná un archivo BIN original de PSX.")
+    # En el primer uso del EXE, obtener el catálogo si aún no existe.
+    # Con una copia local, la identificación no requiere conexión.
+    if catalogo is None and not (CARPETA / NOMBRE_CATALOGO).exists():
+        informar("Primer uso: descargando el catálogo de GTrad...")
+        try:
+            actualizar_catalogo(informar=informar)
+        except Exception as e:
+            raise RuntimeError("No hay un catálogo local y no se pudo descargar. "
+                               "Comprobá la conexión a Internet y volvé a intentarlo.\n"
+                               f"Detalle: {e}") from e
     informar("Leyendo el catálogo de traducciones...")
     _, parches = cargar_catalogo(catalogo)
     informar("Identificando el BIN original...")
