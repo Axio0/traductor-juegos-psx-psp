@@ -1,10 +1,10 @@
-
 #!/usr/bin/env python3
 """gtrad - Traductor de textos de videojuegos con Ollama."""
 
 import argparse
 import csv
 import json
+import os
 import re
 import sys
 import requests
@@ -44,12 +44,14 @@ def leer(p):
 def guardar(p, filas):
     p.mkdir(parents=True, exist_ok=True)
 
-    with (p / "textos.csv").open(
-        "w", encoding="utf-8", newline=""
-    ) as f:
+    # Escritura atomica: una interrupcion no deja el CSV a medio escribir.
+    destino = p / "textos.csv"
+    temporal = p / "textos.csv.tmp"
+    with temporal.open("w", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(f, fieldnames=CAMPOS)
         w.writeheader()
         w.writerows(filas)
+    os.replace(temporal, destino)
 
 
 def glosario(p):
@@ -88,6 +90,7 @@ def nuevo(a):
         "origen": "inglés",
         "destino": "español neutro",
         "modelo": "qwen3.5:9b",
+        "textos_por_solicitud": 1,
         "contexto": (
             "Describí acá el juego, el tono y los personajes."
         )
@@ -229,7 +232,7 @@ def pedir(cfg, system, prompt, modelo):
                 "think": False,
                 "options": {
                     "temperature": 0.2,
-                    "num_ctx": 4096
+                    "num_ctx": 8192
                 },
                 "messages": [
                     {
@@ -278,164 +281,233 @@ def pedir(cfg, system, prompt, modelo):
 # TRADUCIR
 # ------------------------------------------------------------------
 
+def terminos_glosario(gl, texto):
+    # Conserva la compatibilidad con idiomas sin separacion por espacios.
+    return {k: v for k, v in gl.items() if k.lower() in texto.lower()}
+
+
+def problema_traduccion(src, out, maximo):
+    if not isinstance(out, str) or not out.strip():
+        return "La respuesta esta vacia."
+    if not validar_codigos(src, out):
+        return "Se alteraron, perdieron o duplicaron codigos. Copialos exactamente."
+    if maximo and len(out) > maximo:
+        return f"La traduccion tiene {len(out)} caracteres; maximo {maximo}."
+    return ""
+
+
+def leer_respuesta_grupo(texto):
+    """Acepta un objeto JSON id -> traduccion, sin claves duplicadas."""
+    texto = texto.strip()
+    if texto.startswith("```"):
+        texto = re.sub(r"^```(?:json)?[ \t]*\r?\n", "", texto, flags=re.I)
+        texto = re.sub(r"\r?\n```[ \t]*$", "", texto).strip()
+
+    def sin_duplicados(pares):
+        resultado = {}
+        for clave, valor in pares:
+            if clave in resultado:
+                raise ValueError(f"ID duplicado: {clave}")
+            resultado[clave] = valor
+        return resultado
+
+    datos = json.loads(texto, object_pairs_hook=sin_duplicados)
+    if not isinstance(datos, dict):
+        raise ValueError("La respuesta agrupada no es un objeto JSON.")
+    return datos
+
+
 def traducir(a):
     p = ruta(a.proyecto)
     cfg = cfg_de(p)
     gl = glosario(p)
-
     modelo = a.modelo or cfg["modelo"]
+    cantidad = a.textos_por_solicitud
+    if cantidad is None:
+        cantidad = cfg.get("textos_por_solicitud", 1)
+    if type(cantidad) is not int or not 1 <= cantidad <= 20:
+        sys.exit("textos_por_solicitud debe ser un entero entre 1 y 20.")
+    if a.limite is not None and a.limite < 0:
+        sys.exit("--limite no puede ser negativo.")
 
-    system = (
-        f"Sos traductor profesional de videojuegos. "
+    reglas = (
+        "Sos traductor profesional de videojuegos. "
         f"Juego: {cfg['juego']}. "
-        f"Traducí del {cfg['origen']} al {cfg['destino']}. "
+        f"Traduci del {cfg['origen']} al {cfg['destino']}. "
         f"{cfg['contexto']} "
-        "Devolvé SOLAMENTE la traducción, sin comillas ni explicaciones. "
-        "Conservá exactamente todos los códigos, etiquetas y marcadores "
-        "entre llaves, corchetes o signos angulares. "
-        "No traduzcas, elimines, dupliques ni cambies de orden esos códigos. "
-        "Los marcadores [HM_CTRL_XXXX] son elementos protegidos del juego: "
-        "copialos exactamente como aparecen. "
-        "No inventes marcadores nuevos."
+        "Conserva exactamente todos los codigos, etiquetas y marcadores "
+        "entre llaves, corchetes o signos angulares. No los traduzcas, "
+        "elimines, dupliques ni cambies de orden. "
+        "Los marcadores [HM_CTRL_XXXX] son elementos protegidos del juego."
+    )
+    system_individual = reglas + " Devolve solamente la traduccion, sin explicaciones ni envoltorios."
+    system_grupo = reglas + (
+        " Traduce varios textos independientes. Entrega exclusivamente un "
+        "objeto JSON valido con cada ID exacto como clave y su traduccion "
+        "como valor de texto. Escapa las comillas y los saltos de linea "
+        "segun JSON. No agregues ids, explicaciones ni bloques de codigo."
     )
 
     filas = leer(p)
+    originales_hm = {}
+    if cfg.get("originales_hm"):
+        import hm_puente as hp
+        originales_hm = {str(x["id"]): x["text"] for x in json.loads(
+            Path(cfg["originales_hm"]).read_text(encoding="utf-8-sig"))}
 
-    memoria = {
-        r["original"]: r["traduccion"]
-        for r in filas
-        if r["estado"] in ("ok", "manual")
-        and r["traduccion"].strip()
-    }
-
-    hechas = 0
-
-    for i, r in enumerate(filas):
-
-        if r["estado"] in ("ok", "manual") and not a.todo:
-            continue
-
-        if a.limite is not None and hechas >= a.limite:
-            break
-
+    # No se cambia la columna original ni la numeracion de sus marcadores.
+    # La interpretacion de {0053} solo se realiza en memoria, al traducir.
+    def fuente(r):
         src = r["original"]
+        if r["id"] in originales_hm:
+            bruto = originales_hm[r["id"]]
+            if src == hp.preparar_texto(bruto, legado=True)[0]:
+                return hp.preparar_texto(bruto)[0]
+        return src
 
-        if not src.strip():
-            r.update(
-                traduccion=src,
-                estado="ok"
-            )
-            guardar(p, filas)
-            continue
+    fuentes = [fuente(r) for r in filas]
+    memoria = {}
+    for i, r in enumerate(filas):
+        if r["estado"] in ("ok", "manual"):
+            t = r["traduccion"]
+            if not problema_traduccion(fuentes[i], t, None):
+                # Las correcciones manuales tienen prioridad.
+                if fuentes[i] not in memoria or r["estado"] == "manual":
+                    memoria[fuentes[i]] = t
 
-        if src in memoria:
-            traduccion = memoria[src]
+    indices = [i for i, r in enumerate(filas)
+               if r["estado"] != "manual"
+               and (a.todo or r["estado"] != "ok")]
+    if a.limite is not None:
+        indices = indices[:a.limite]
 
-            if validar_codigos(src, traduccion):
-                r.update(
-                    traduccion=traduccion,
-                    estado="ok"
-                )
-                guardar(p, filas)
-                continue
+    hechas = reutilizadas = peticiones = grupos = fallback = 0
+    print(f"Modelo: {modelo} | Textos por solicitud: {cantidad}", flush=True)
 
-        gls = [
-            f'"{k}" = "{v}"'
-            for k, v in gl.items()
-            if k.lower() in src.lower()
-        ]
+    def maximo(i):
+        m = str(filas[i].get("max", ""))
+        return int(m) if m.isdigit() else None
 
-        prev = [
-            x["original"]
-            for x in filas[max(0, i - 2):i]
-        ]
-
-        base = (
-            (f"Glosario obligatorio: {'; '.join(gls)}\n" if gls else "")
-            + (
-                f"Líneas anteriores (solo contexto): "
-                f"{' | '.join(prev)}\n"
-                if prev else ""
-            )
-            + f"Traducí este texto:\n{src}"
-        )
-
-        tope = (
-            int(r["max"])
-            if str(r["max"]).isdigit()
-            else None
-        )
-
-        prompt = base
-        ok = False
-        out = ""
-
-        for intento in range(3):
-            try:
-                out = pedir(cfg, system, prompt, modelo)
-
-            except RuntimeError as e:
-                r.update(
-                    traduccion="",
-                    estado="revisar"
-                )
-                guardar(p, filas)
-                print(f"[{r['id']}] ERROR: {e}")
-                break
-
-            if not out:
-                prompt = (
-                    base
-                    + "\nTu respuesta estaba vacía. "
-                    "Devolvé solamente la traducción."
-                )
-
-            elif not validar_codigos(src, out):
-                prompt = (
-                    base
-                    + "\nTu intento alteró, perdió o duplicó códigos. "
-                    "Copiá exactamente todos los códigos originales "
-                    "y mantené su orden. "
-                    f"\nTu intento anterior:\n{out}"
-                )
-
-            elif tope and len(out) > tope:
-                prompt = (
-                    base
-                    + f"\nTu versión tiene {len(out)} caracteres. "
-                    f"El máximo es {tope}. "
-                    f"\nTu intento anterior:\n{out}"
-                )
-
-            else:
-                ok = True
-                break
-
-        else:
-            r.update(
-                traduccion=out,
-                estado="revisar"
-            )
-
+    def guardar_resultado(i, texto, ok):
+        nonlocal hechas
+        r = filas[i]
+        r.update(traduccion=texto, estado="ok" if ok else "revisar")
         if ok:
-            r.update(
-                traduccion=out,
-                estado="ok"
-            )
-            memoria[src] = out
-
-        guardar(p, filas)
+            memoria[fuentes[i]] = texto
         hechas += 1
+        # Guardamos tambien cada resultado del fallback.
+        print(f"[{r['id']}] {'OK' if ok else 'REVISAR'} {fuentes[i]} -> {texto}", flush=True)
 
-        print(
-            f"[{r['id']}] "
-            f"{'OK' if ok else 'REVISAR'} "
-            f"{src} -> {r['traduccion']}"
+    def pedir_contado(system, prompt):
+        nonlocal peticiones
+        peticiones += 1
+        return pedir(cfg, system, prompt, modelo)
+
+    def traducir_individual(i):
+        src = fuentes[i]
+        gls = terminos_glosario(gl, src)
+        prev = fuentes[max(0, i - 2):i]
+        base = (
+            ("Glosario obligatorio: " + json.dumps(gls, ensure_ascii=False) + "\n" if gls else "")
+            + ("Lineas anteriores (solo contexto): " + " | ".join(prev) + "\n" if prev else "")
+            + f"Traduci este texto:\n{src}"
         )
+        prompt = base
+        out = ""
+        for _ in range(3):
+            out = pedir_contado(system_individual, prompt)
+            error = problema_traduccion(src, out, maximo(i))
+            if not error:
+                return out, True
+            prompt = base + f"\nProblema: {error}\nTu intento anterior:\n{out}"
+        return out, False
+
+    def prompt_grupo(grupo):
+        entradas = [
+            {"id": filas[i]["id"], "original": fuentes[i],
+             **({"max": maximo(i)} if maximo(i) else {})}
+            for i in grupo
+        ]
+        gls = terminos_glosario(gl, "\n".join(fuentes[i] for i in grupo))
+        datos = {"glosario": gls, "textos": entradas}
+        return (
+            "Traduce cada entrada manteniendo su ID y sus marcadores. "
+            "Usa los otros textos unicamente como contexto. "
+            "El campo max, cuando exista, limita los caracteres de salida. "
+            "Responde con un objeto JSON id -> traduccion.\n"
+            + json.dumps(datos, ensure_ascii=False)
+        )
+
+    def procesar_grupo(grupo):
+        nonlocal grupos, fallback, reutilizadas
+        # Reutilizar traducciones ya guardadas cuando pasan las validaciones.
+        pendientes = []
+        for i in grupo:
+            src = fuentes[i]
+            if not src.strip():
+                guardar_resultado(i, src, True)
+            elif not a.todo and src in memoria and not problema_traduccion(src, memoria[src], maximo(i)):
+                guardar_resultado(i, memoria[src], True)
+                reutilizadas += 1
+            else:
+                pendientes.append(i)
+        if not pendientes:
+            guardar(p, filas)
+            return
+
+        faltantes = pendientes
+        if len(pendientes) > 1:
+            grupos += 1
+            print(f"Grupo {grupos}: {len(pendientes)} textos", flush=True)
+            respuesta = pedir_contado(system_grupo, prompt_grupo(pendientes))
+            try:
+                recibidos = leer_respuesta_grupo(respuesta)
+            except ValueError as e:
+                print(f"JSON agrupado invalido: {e}. Reintento individual.", flush=True)
+                recibidos = {}
+            faltantes = []
+            for i in pendientes:
+                candidato = recibidos.get(filas[i]["id"])
+                error = problema_traduccion(fuentes[i], candidato, maximo(i))
+                if error:
+                    print(f"[{filas[i]['id']}] Grupo rechazado: {error}", flush=True)
+                    faltantes.append(i)
+                else:
+                    guardar_resultado(i, candidato.strip(), True)
+            guardar(p, filas)
+            fallback += len(faltantes)
+
+        for i in faltantes:
+            src = fuentes[i]
+            if not a.todo and src in memoria and not problema_traduccion(src, memoria[src], maximo(i)):
+                guardar_resultado(i, memoria[src], True)
+                reutilizadas += 1
+            else:
+                out, ok = traducir_individual(i)
+                guardar_resultado(i, out, ok)
+            guardar(p, filas)
+
+    grupo = []
+    try:
+        for i in indices:
+            candidato = grupo + [i]
+            # Limite conservador por caracteres (no es un contador de tokens).
+            # Evita grupos largos con contexto 4096; un texto largo va solo.
+            costo = len(system_grupo) + len(prompt_grupo(candidato)) + sum(
+                len(fuentes[j]) + len(filas[j]["id"]) + 24 for j in candidato)
+            if grupo and (len(candidato) > cantidad or costo > 9600):
+                procesar_grupo(grupo)
+                grupo = []
+            grupo.append(i)
+        if grupo:
+            procesar_grupo(grupo)
+    except RuntimeError as e:
+        guardar(p, filas)
+        sys.exit(f"ERROR: {e}. Se conserva el avance guardado; volve a ejecutar la tanda.")
 
     guardar(p, filas)
-
     print(f"\nProceso terminado. Textos procesados: {hechas}")
+    print(f"Solicitudes a Ollama: {peticiones} | Grupos: {grupos} | Reintentos individuales: {fallback} | Reutilizados: {reutilizadas}")
 
 
 # ------------------------------------------------------------------
@@ -554,6 +626,7 @@ for nom, fn, extra in comandos:
     if nom == "traducir":
         s.add_argument("--modelo")
         s.add_argument("--limite", type=int)
+        s.add_argument("--textos-por-solicitud", type=int)
         s.add_argument(
             "--todo",
             action="store_true",
@@ -567,5 +640,6 @@ for nom, fn, extra in comandos:
             default="json"
         )
 
-a = ap.parse_args()
-a.fn(a)
+if __name__ == "__main__":
+    a = ap.parse_args()
+    a.fn(a)

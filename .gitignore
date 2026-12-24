@@ -38,3 +38,10 @@ __pycache__/
 # Sistema
 Thumbs.db
 .DS_Store
+
+# Compilaciones y parches
+*.xdelta
+build/
+dist/
+*.spec
+*.bak*

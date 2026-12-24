@@ -6,7 +6,7 @@
 #   preparar: JSON extraido -> JSON con codigos protegidos (para GTrad)
 #   ajustar:  CSV/JSON de GTrad -> JSON final para insertar en el juego
 #
-# El CSV de GTrad conserva el espanol correcto (tildes, enie).
+# El CSV de GTrad conserva el espanol correcto.
 # La normalizacion a caracteres compatibles con la fuente del juego
 # se aplica SOLO al generar el JSON final.
 
@@ -19,10 +19,11 @@ import unicodedata
 from pathlib import Path
 
 
-# Codigos del juego: todos se protegen, incluidos los de cabecera.
+# Codigos del juego.
 TOK = re.compile(r"\{[0-9a-fA-F]{4}\}")
 
-# Separador estructural entre cuadros. No se convierte en marcador.
+# Separador estructural entre cuadros.
+# No se convierte en marcador.
 SEP = re.compile(r"(\{0ffc\}\{0ffb\}\n?)", re.IGNORECASE)
 
 # Marcadores temporales usados durante la traduccion.
@@ -32,6 +33,10 @@ MARCADOR = re.compile(r"\[HM_CTRL_[0-9]{4,}\]")
 PREFIJO = re.compile(r"^(?:\{[0-9a-fA-F]{4}\})+")
 
 ANCHO_NOMBRE = 6
+
+# Codigos de menu de elecciones.
+ELECCION = re.compile(r"\{0ff(?:6|8|9|a)\}", re.IGNORECASE)
+
 
 # ---------------------------------------------------------------------------
 # Normalizacion de caracteres
@@ -57,8 +62,7 @@ RAYA = re.compile(r"[ ]*[—–−-]+[ ]*")
 def normalizar(texto):
     """
     Convierte el texto a caracteres que la fuente del juego puede mostrar.
-    La enie se reemplaza ANTES de quitar tildes, si no NFD la descompone.
-    Una raya o guion al inicio de linea se elimina; en medio pasa a espacio.
+    La enie se reemplaza antes de quitar tildes.
     No toca los codigos {xxxx} ni los marcadores [HM_CTRL_xxxx].
     """
     for origen, destino in REEMPLAZOS.items():
@@ -71,13 +75,13 @@ def normalizar(texto):
     return "".join(c for c in texto if unicodedata.category(c) != "Mn")
 
 
-# Tabla real de hm_texto.py: letras, numeros, espacio y  ? ! . , " :
+# Tabla real de hm_texto.py.
 # El apostrofe solo existe en las contracciones 't 's 'l 'm 'r 'v.
-# Se puede reemplazar con --tabla caracteres_validos.txt
 CARACTERES_POR_DEFECTO = (
     set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
     | set(' ?!.,":')
 )
+
 CONTRACCION = re.compile(r"'[tslmrv]")
 
 
@@ -95,9 +99,10 @@ def cargar_tabla(ruta):
 
 
 def caracteres_invalidos(texto, validos):
-    """Devuelve los caracteres del texto que la tabla no puede representar."""
+    """Devuelve los caracteres no representables por la tabla."""
     sin_codigos = TOK.sub("", texto).replace("\n", "")
     sin_codigos = CONTRACCION.sub("", sin_codigos)
+
     return sorted({c for c in sin_codigos if c not in validos})
 
 
@@ -113,18 +118,48 @@ def separar_bloques(texto):
     return bloques, separadores
 
 
-def proteger_bloque(texto, contador, mapa):
-    """Sustituye todos los codigos del bloque por marcadores unicos."""
+def caracter_linguistico(match):
+    """Interpreta solo codigos con significado linguistico conocido.
+
+    0053 se usa para la contraccion inglesa 'd.
+    0069 se trata como guion solo entre letras (part-time, get-together).
+    Se conserva cuando aparece aislado, repetido o en estructuras graficas.
+    """
+    codigo = match.group(0).lower()
+    if codigo == "{0053}":
+        return "'d"
+    if codigo == "{0069}":
+        texto = match.string
+        if (match.start() > 0 and match.end() < len(texto)
+                and texto[match.start() - 1].isalpha()
+                and texto[match.end()].isalpha()):
+            return "-"
+    return None
+
+
+def codigos_estructurales(texto):
+    """Devuelve solo los codigos que deben sobrevivir a la traduccion."""
+    return [m.group(0) for m in TOK.finditer(texto)
+            if caracter_linguistico(m) is None]
+
+
+def proteger_bloque(texto, contador, mapa, legado=False):
+    """Sustituye los codigos del bloque por marcadores unicos."""
+
     def reemplazar(match):
         contador[0] += 1
         marcador = f"[HM_CTRL_{contador[0]:04d}]"
+        if not legado:
+            caracter = caracter_linguistico(match)
+            if caracter is not None:
+                return caracter
         mapa[marcador] = match.group(0)
         return marcador
 
     return TOK.sub(reemplazar, texto)
 
 
-def preparar_texto(texto):
+def preparar_texto(texto, legado=False):
     """
     Protege todos los codigos del juego.
     Los separadores {0ffc}{0ffb} permanecen como estructura.
@@ -134,7 +169,7 @@ def preparar_texto(texto):
     mapa = {}
 
     preparados = [
-        proteger_bloque(bloque, contador, mapa)
+        proteger_bloque(bloque, contador, mapa, legado)
         for bloque in bloques
     ]
 
@@ -142,6 +177,7 @@ def preparar_texto(texto):
 
     for i, bloque in enumerate(preparados):
         resultado.append(bloque)
+
         if i < len(separadores):
             resultado.append(separadores[i])
 
@@ -159,11 +195,11 @@ def ancho(texto):
 
     for match in TOK.finditer(texto):
         total += len(texto[pos:match.start()])
-
         codigo = match.group(0).lower()
 
         if codigo in ("{400a}", "{400e}", "{400f}"):
             total += ANCHO_NOMBRE
+
         elif codigo == "{0069}":
             total += 1
 
@@ -174,7 +210,11 @@ def ancho(texto):
 
 
 def envolver_linea(linea, max_ancho):
-    """Envuelve una linea sin separar codigos de control de sus palabras."""
+    """
+    Envuelve una linea sin separar codigos de control de sus palabras.
+    Conserva los espacios iniciales de los menus.
+    """
+    sangria = linea[:len(linea) - len(linea.lstrip(" "))]
     palabras = linea.split()
 
     if not palabras:
@@ -186,7 +226,7 @@ def envolver_linea(linea, max_ancho):
     for palabra in palabras:
         candidato = palabra if not actual else actual + " " + palabra
 
-        if actual and ancho(candidato) > max_ancho:
+        if actual and ancho(sangria + candidato) > max_ancho:
             resultado.append(actual)
             actual = palabra
         else:
@@ -195,7 +235,10 @@ def envolver_linea(linea, max_ancho):
     if actual:
         resultado.append(actual)
 
-    return resultado
+    salida = [sangria + parte for parte in resultado]
+    if any(ancho(linea) > max_ancho for linea in salida):
+        raise ValueError(f"Una palabra o linea supera el ancho maximo de {max_ancho}.")
+    return salida
 
 
 def envolver(texto, max_ancho=32, max_lineas=4):
@@ -224,8 +267,16 @@ def es_dialogo(texto_original):
     return "{0ff7}" in prefijo.group(0).lower()
 
 
-def restaurar_bloque(original_sin_proteger, original_protegido, traducido,
-                     mapa, max_ancho, max_lineas):
+def restaurar_bloque(
+    original_sin_proteger,
+    original_protegido,
+    traducido,
+    mapa,
+    max_ancho,
+    max_lineas,
+    reflujo=False,
+    continuacion_dialogo=False
+):
     """
     Comprueba los marcadores de un bloque, restaura los codigos
     y ajusta unicamente el cuerpo de los dialogos.
@@ -238,7 +289,6 @@ def restaurar_bloque(original_sin_proteger, original_protegido, traducido,
             "Los marcadores no coinciden en cantidad u orden."
         )
 
-    # Cada marcador debe existir exactamente una vez.
     if len(set(marcadores_originales)) != len(marcadores_originales):
         raise ValueError("Hay marcadores repetidos en el original.")
 
@@ -253,34 +303,38 @@ def restaurar_bloque(original_sin_proteger, original_protegido, traducido,
     if MARCADOR.search(restaurado):
         raise ValueError("Quedaron marcadores sin restaurar.")
 
-    # Los menus y textos informativos conservan sus saltos originales.
-    if not es_dialogo(original_sin_proteger):
+    if TOK.sub("", original_sin_proteger).strip() and not TOK.sub("", restaurado).strip():
+        raise ValueError("Un cuadro con texto original quedo vacio.")
+
+    dialogo = es_dialogo(original_sin_proteger)
+    if not dialogo and not continuacion_dialogo:
         return restaurado
 
-    # Separa la cabecera original de su cuerpo.
-    prefijo_original = PREFIJO.match(original_sin_proteger)
+    cabecera = ""
+    cuerpo = restaurado
+    if dialogo:
+        prefijo_original = PREFIJO.match(original_sin_proteger)
+        prefijo_traducido = PREFIJO.match(restaurado)
+        if not prefijo_traducido:
+            raise ValueError("La traduccion perdio la cabecera del dialogo.")
+        if TOK.findall(prefijo_original.group(0)) != TOK.findall(prefijo_traducido.group(0)):
+            raise ValueError("Cambio la cabecera del dialogo.")
+        cabecera = prefijo_traducido.group(0)
+        cuerpo = restaurado[prefijo_traducido.end():]
 
-    if not prefijo_original:
-        return restaurado
+    try:
+        cuerpo = envolver(cuerpo, max_ancho, max_lineas)
 
-    cantidad_codigos_cabecera = len(TOK.findall(prefijo_original.group(0)))
+    except ValueError:
+        if not reflujo or ELECCION.search(cuerpo):
+            raise
 
-    # La cabecera traducida ya esta restaurada. Se extrae la misma
-    # cantidad de codigos iniciales para no envolverlos como texto.
-    prefijo_traducido = PREFIJO.match(restaurado)
-
-    if not prefijo_traducido:
-        raise ValueError("La traduccion perdio la cabecera del dialogo.")
-
-    codigos_traducidos = TOK.findall(prefijo_traducido.group(0))
-
-    if len(codigos_traducidos) != cantidad_codigos_cabecera:
-        raise ValueError("Cambio la cantidad de codigos de cabecera.")
-
-    cabecera = prefijo_traducido.group(0)
-    cuerpo = restaurado[prefijo_traducido.end():]
-
-    cuerpo = envolver(cuerpo, max_ancho, max_lineas)
+        # Reacomoda el texto sin modificar los codigos.
+        cuerpo = envolver(
+            " ".join(cuerpo.split("\n")),
+            max_ancho,
+            max_lineas
+        )
 
     return cabecera + cuerpo
 
@@ -358,6 +412,7 @@ def leer_traducciones(ruta):
             lector = csv.DictReader(f)
 
             requeridos = {"id", "traduccion"}
+
             if not lector.fieldnames or not requeridos.issubset(
                 set(lector.fieldnames)
             ):
@@ -365,8 +420,6 @@ def leer_traducciones(ruta):
                     "El CSV debe tener al menos las columnas id,traduccion."
                 )
 
-            # La columna "estado" es opcional: si existe, solo se toman
-            # las filas ok o manual; si no existe, se toman todas.
             tiene_estado = "estado" in lector.fieldnames
 
             for fila in lector:
@@ -409,6 +462,129 @@ def leer_traducciones(ruta):
 # Comando: ajustar
 # ---------------------------------------------------------------------------
 
+def reconstruir(
+    original,
+    traducido_original,
+    validos,
+    max_ancho,
+    max_lineas,
+    reflujo=False
+):
+    """
+    Valida una traduccion y devuelve el texto final listo para insertar.
+    La usan ajustar y reintentar.py.
+    """
+    traducido = normalizar(traducido_original)
+    _, mapa_legado = preparar_texto(original, legado=True)
+    preparado, mapa = preparar_texto(original)
+
+    # Mantener compatibilidad con el CSV antiguo, sin renumerar los
+    # marcadores restantes. Solo se retiran los que eran linguisticos.
+    for marcador, codigo in mapa_legado.items():
+        if marcador in mapa:
+            continue
+        if codigo.lower() == "{0069}":
+            # Si el marcador antiguo quedo entre dos palabras, no unirlas.
+            patron = r"(?<=[^\W\d_])" + re.escape(marcador) + r"(?=[^\W\d_])"
+            traducido = re.sub(patron, " ", traducido)
+        traducido = traducido.replace(marcador, "")
+
+    bloques_originales, separadores_originales = separar_bloques(preparado)
+    bloques_traducidos, separadores_traducidos = separar_bloques(traducido)
+
+    # CAMBIO:
+    # Compara los codigos estructurales sin exigir que el modelo
+    # conserve el salto de linea posterior al separador.
+    # Al reconstruir se utilizan los separadores originales.
+    sep_originales = [
+        s.rstrip("\n").lower()
+        for s in separadores_originales
+    ]
+
+    sep_traducidos = [
+        s.rstrip("\n").lower()
+        for s in separadores_traducidos
+    ]
+
+    if sep_originales != sep_traducidos:
+        raise ValueError(
+            "Se modificaron o eliminaron separadores de cuadros."
+        )
+
+    if len(bloques_originales) != len(bloques_traducidos):
+        raise ValueError("Cambio la cantidad de bloques del texto.")
+
+    originales_por_bloque, _ = separar_bloques(original)
+
+    if len(originales_por_bloque) != len(bloques_originales):
+        raise ValueError("No coincide la estructura del original.")
+
+    bloques_restaurados = []
+    dialogo_activo = False
+
+    for original_bloque, bloque_original, bloque_traducido in zip(
+        originales_por_bloque,
+        bloques_originales,
+        bloques_traducidos
+    ):
+        dialogo_activo = dialogo_activo or es_dialogo(original_bloque)
+        bloques_restaurados.append(
+            restaurar_bloque(
+                original_bloque,
+                bloque_original,
+                bloque_traducido,
+                mapa,
+                max_ancho,
+                max_lineas,
+                reflujo,
+                continuacion_dialogo=dialogo_activo
+            )
+        )
+
+    # Reconstruye utilizando los separadores originales.
+    partes = []
+
+    for i, bloque in enumerate(bloques_restaurados):
+        partes.append(bloque)
+
+        if i < len(separadores_originales):
+            partes.append(separadores_originales[i])
+
+    texto_final = "".join(partes)
+
+    # Todos los codigos originales deben conservarse en el mismo orden.
+    if codigos_estructurales(original) != TOK.findall(texto_final):
+        raise ValueError(
+            "La secuencia final de codigos no coincide con el original."
+        )
+
+    invalidos = caracteres_invalidos(texto_final, validos)
+
+    if invalidos:
+        raise ValueError(
+            "Caracteres no soportados por la tabla: "
+            + " ".join(repr(c) for c in invalidos)
+        )
+
+    # GTRAD_VALIDACION_SECTOR
+    import hm_texto
+
+    cantidad = len(hm_texto.codificar(texto_final))
+
+    if cantidad > hm_texto.WORDS:
+        exceso = cantidad - hm_texto.WORDS
+
+        raise ValueError(
+            f"Texto demasiado largo para el sector: "
+            f"{cantidad} > {hm_texto.WORDS} palabras binarias. "
+            f"Reduce al menos {exceso} unidades codificadas. "
+            "Acorta las frases sin perder informacion ni "
+            "modificar los codigos de control."
+        )
+
+    return texto_final
+
+
 def ajustar(args):
     ruta_original = Path(args.original)
     ruta_salida = Path(args.salida)
@@ -418,12 +594,11 @@ def ajustar(args):
 
     traducciones = leer_traducciones(args.traduccion)
 
-    # Correcciones manuales: pisan lo que venga de GTrad y sobreviven
-    # si se vuelve a exportar el CSV.
-    if args.correcciones:
-        corregidas = leer_traducciones(args.correcciones)
+    # Las correcciones posteriores tienen prioridad.
+    for ruta_corr in args.correcciones:
+        corregidas = leer_traducciones(ruta_corr)
         traducciones.update(corregidas)
-        print(f"Correcciones aplicadas: {len(corregidas)}")
+        print(f"Correcciones de {ruta_corr}: {len(corregidas)}")
 
     validos = cargar_tabla(args.tabla)
 
@@ -432,97 +607,32 @@ def ajustar(args):
 
     listos = {}
     revisar = []
-    procesados = 0
-    omitidos = 0
+    sin_traducir = 0
 
     for item in originales:
         identificador = str(item.get("id", ""))
         original = str(item.get("text", ""))
 
         if identificador not in traducciones:
+            sin_traducir += 1
             continue
 
-        # Se conserva la traduccion con tildes y enie para el archivo de
-        # revision; el juego recibe la version normalizada.
         traducido_original = traducciones[identificador]
-        traducido = normalizar(traducido_original)
+        preparado, _ = preparar_texto(original)
+
+        if traducido_original.strip() in (preparado.strip(), preparar_texto(original, legado=True)[0].strip()):
+            sin_traducir += 1
+            continue
 
         try:
-            preparado, mapa = preparar_texto(original)
-
-            bloques_originales, separadores_originales = separar_bloques(
-                preparado
+            listos[identificador] = reconstruir(
+                original,
+                traducido_original,
+                validos,
+                args.ancho,
+                args.lineas,
+                args.reflujo
             )
-            bloques_traducidos, separadores_traducidos = separar_bloques(
-                traducido
-            )
-
-            if separadores_originales != separadores_traducidos:
-                raise ValueError(
-                    "Se modificaron o eliminaron separadores de cuadros."
-                )
-
-            if len(bloques_originales) != len(bloques_traducidos):
-                raise ValueError(
-                    "Cambio la cantidad de bloques del texto."
-                )
-
-            bloques_restaurados = []
-
-            # Para detectar dialogos se usa el original sin proteger.
-            originales_por_bloque, _ = separar_bloques(original)
-
-            if len(originales_por_bloque) != len(bloques_originales):
-                raise ValueError("No coincide la estructura del original.")
-
-            for original_bloque, bloque_original, bloque_traducido in zip(
-                originales_por_bloque,
-                bloques_originales,
-                bloques_traducidos
-            ):
-                restaurado = restaurar_bloque(
-                    original_bloque,
-                    bloque_original,
-                    bloque_traducido,
-                    mapa,
-                    args.ancho,
-                    args.lineas
-                )
-                bloques_restaurados.append(restaurado)
-
-            # Reconstruye el texto con los separadores originales.
-            partes = []
-
-            for i, bloque in enumerate(bloques_restaurados):
-                partes.append(bloque)
-
-                if i < len(separadores_originales):
-                    partes.append(separadores_originales[i])
-
-            texto_final = "".join(partes)
-
-            # Verificacion final: todos los codigos originales deben
-            # estar presentes en el mismo orden.
-            codigos_originales = TOK.findall(original)
-            codigos_finales = TOK.findall(texto_final)
-
-            if codigos_originales != codigos_finales:
-                raise ValueError(
-                    "La secuencia final de codigos no coincide "
-                    "con el original."
-                )
-
-            # Validacion contra la tabla de caracteres del juego.
-            invalidos = caracteres_invalidos(texto_final, validos)
-
-            if invalidos:
-                raise ValueError(
-                    "Caracteres no soportados por la tabla: "
-                    + " ".join(repr(c) for c in invalidos)
-                )
-
-            listos[identificador] = texto_final
-            procesados += 1
 
         except Exception as error:
             revisar.append({
@@ -531,7 +641,6 @@ def ajustar(args):
                 "traduccion": traducido_original,
                 "motivo": str(error)
             })
-            omitidos += 1
 
     ruta_salida.parent.mkdir(parents=True, exist_ok=True)
 
@@ -547,10 +656,11 @@ def ajustar(args):
 
     print()
     print("===== RESULTADO =====")
-    print(f"Textos reconstruidos: {procesados}")
-    print(f"Textos para revisar:  {omitidos}")
+    print(f"Textos reconstruidos: {len(listos)}")
+    print(f"Textos para revisar:  {len(revisar)}")
+    print(f"Sin traducir (no se tocan): {sin_traducir}")
     print(f"Archivo listo:        {ruta_salida}")
-    print(f"Archivo de revision:  {ruta_revision}")
+    print(f"Archivo de revision:   {ruta_revision}")
 
 
 # ---------------------------------------------------------------------------
@@ -568,18 +678,20 @@ def main():
         "preparar",
         help="Prepara textos y protege los codigos."
     )
+
     p_preparar.add_argument("entrada")
     p_preparar.add_argument("salida")
     p_preparar.add_argument("--prefijo", default="")
     p_preparar.add_argument("--desde", default="")
     p_preparar.add_argument("--hasta", default="")
     p_preparar.add_argument("--limite", type=int, default=0)
+
     p_preparar.add_argument(
         "--ids",
         default="",
-        help="Lista de ids separados por coma (solo esos textos)."
+        help="Lista de ids separados por coma."
     )
-    # Se aceptan por compatibilidad con GTrad; preparar no los usa.
+
     p_preparar.add_argument("--ancho", type=int, default=32)
     p_preparar.add_argument("--lineas", type=int, default=4)
     p_preparar.add_argument("--proyecto", default="")
@@ -587,31 +699,41 @@ def main():
 
     p_ajustar = sub.add_parser(
         "ajustar",
-        help="Normaliza, restaura codigos y prepara el JSON para insertar."
+        help="Normaliza, restaura codigos y prepara el JSON final."
     )
+
     p_ajustar.add_argument("original")
     p_ajustar.add_argument("traduccion")
     p_ajustar.add_argument("salida")
     p_ajustar.add_argument("--ancho", type=int, default=32)
     p_ajustar.add_argument("--lineas", type=int, default=4)
+
+    p_ajustar.add_argument(
+        "--reflujo",
+        action="store_true",
+        help="Reacomoda el texto al ancho del cuadro."
+    )
+
     p_ajustar.add_argument(
         "--tabla",
         default="",
-        help="Archivo UTF-8 con los caracteres validos del juego "
-             "(por defecto, ASCII imprimible)."
+        help="Archivo UTF-8 con los caracteres validos del juego."
     )
+
     p_ajustar.add_argument(
         "--correcciones",
-        default="",
-        help="JSON {id: traduccion} con correcciones manuales que "
-             "reemplazan a las del CSV."
+        nargs="+",
+        default=[],
+        help="JSON de correcciones. El ultimo tiene prioridad."
     )
+
     p_ajustar.set_defaults(func=ajustar)
 
     args = parser.parse_args()
 
     try:
         args.func(args)
+
     except Exception as error:
         print(f"ERROR: {error}", file=sys.stderr)
         sys.exit(1)
