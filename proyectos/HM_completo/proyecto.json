@@ -1,0 +1,7 @@
+{
+  "juego": "Harvest Moon: Back to Nature",
+  "origen": "inglés",
+  "destino": "español neutro",
+  "modelo": "qwen3.5:9b",
+  "contexto": "Traduce un videojuego de simulación de vida rural para PlayStation 1. El jugador administra una granja, cultiva, cría animales, participa en festivales y desarrolla relaciones con los habitantes de Mineral Town. Usa español neutro natural, claro y conciso, apropiado para diálogos de videojuegos. Conserva la personalidad de cada personaje, el sentido original, los nombres propios y los términos recurrentes. No agregues información ni omitas contenido. El texto contiene marcadores con la forma [HM_CTRL_0001] y separadores {0ffc}{0ffb}: cópialos exactamente iguales, en el mismo orden y sin agregar espacios dentro de ellos. Conserva los saltos de línea. No traduzcas los nombres de personajes ni los identificadores. El espacio en pantalla es muy limitado: usa frases cortas y no hagas la traducción más larga que el original. Evita guiones, paréntesis, punto y coma, porcentajes y barras."
+}

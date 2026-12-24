@@ -45,3 +45,5 @@ build/
 dist/
 *.spec
 *.bak*
+
+muestra.txt
