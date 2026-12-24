@@ -1,0 +1,23 @@
+{
+  "version_formato": 1,
+  "parches": [
+    {
+      "id": "harvest-moon-btn-usa-es-beta7",
+      "juego": "Harvest Moon: Back to Nature",
+      "consola": "PSX",
+      "region": "USA",
+      "serial": "SLUS-01115",
+      "idioma": "Español",
+      "version": "Beta 7",
+      "creditos": "GTrad / Axio0",
+      "proyecto": "https://github.com/Axio0/traductor-juegos-psx-psp",
+      "original_sha256": "41f81532a5fd70d6f79e7b5750513c35eee732d5e31ba144a1db7e90d84d97de",
+      "original_bytes": 213954384,
+      "resultado_sha256": "aeb834c62aa18e57d65ec00e7eff77a1fac3a26a4a26deb0e518a146980d37d0",
+      "resultado_bytes": 213954384,
+      "parche": "HarvestMoon_ES_Beta7.xdelta",
+      "salida_bin": "Harvest Moon ES Beta 7.bin",
+      "modo_pista": "MODE2/2352"
+    }
+  ]
+}
