@@ -145,3 +145,11 @@ desarrollo del proyecto, podés realizar una donación voluntaria.
 
 - [☕ Cafecito (Argentina)](https://cafecito.app/axio0)
 - [❤️ Ko-fi (Internacional)](https://ko-fi.com/axio0)
+
+## Apoyá el desarrollo de GTrad
+
+GTrad y sus traducciones son gratuitas. Si querés apoyar el
+desarrollo del proyecto, podés realizar una donación voluntaria.
+
+- [☕ Cafecito (Argentina)](https://cafecito.app/axio0)
+- [❤️ Ko-fi (Internacional)](https://ko-fi.com/axio0)
